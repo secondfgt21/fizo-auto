@@ -110,77 +110,204 @@ function decrypt(text: string) {
     return decrypted.toString();
 }
 
+function escapeRegex(str: string): string {
+    return str.replace(/[.*+?^$|()[\]{}\\]/g, "\\$&");
+}
+
+const PROMO_MODAL_REGEX = /Fitur Baru|format tebal atau miring/i;
+
+/** Semua `.arco-modal-wrapper` yang benar-benar terlihat (bukan hanya .first()). */
+async function getVisibleModalWrappers(page: Page): Promise<Locator[]> {
+    if (page.isClosed()) return [];
+    const all = await page.locator(selectors.modalWrapper).all().catch(() => [] as Locator[]);
+    const visible: Locator[] = [];
+    for (const w of all) {
+        if (await w.isVisible().catch(() => false)) visible.push(w);
+    }
+    return visible;
+}
+
+async function describeModalWrapper(wrapper: Locator): Promise<{ text: string; buttons: string[] }> {
+    const text = (await wrapper.innerText({ timeout: 500 }).catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 300);
+    const buttons = await wrapper
+        .locator("button, [role='button'], .arco-modal-close-icon, .arco-modal-close-btn")
+        .evaluateAll((els) => els.map((e) => (e as HTMLElement).outerHTML.slice(0, 200)))
+        .catch(() => [] as string[]);
+    return { text, buttons };
+}
+
+/** Cetak isi modal penghalang (innerText ≤300 char + HTML tombol) agar jelas ini popup apa. */
+async function logBlockingModals(page: Page, context: string): Promise<void> {
+    const wrappers = await getVisibleModalWrappers(page);
+    if (wrappers.length === 0) {
+        console.log(`[Fizzo] [Modal] ${context}: tidak ada .arco-modal-wrapper visible.`);
+        return;
+    }
+    for (let i = 0; i < wrappers.length; i++) {
+        const { text, buttons } = await describeModalWrapper(wrappers[i]);
+        console.log(
+            `[Fizzo] [Modal] ${context} #${i + 1}/${wrappers.length}\n  innerText: "${text}"\n  tombol: ${JSON.stringify(buttons)}`
+        );
+    }
+}
+
+/** Hapus paksa wrapper + mask promo, kembalikan pointer-events/overflow body. HANYA untuk popup promo yang dikenal. */
+async function forceRemoveModalWrapper(wrapper: Locator, page: Page): Promise<void> {
+    await wrapper
+        .evaluate((el) => {
+            const parent = el.parentElement;
+            const mask = el.previousElementSibling;
+            if (mask && /arco-modal-mask/.test((mask as HTMLElement).className || "")) mask.remove();
+            parent?.querySelectorAll(".arco-modal-mask").forEach((m) => m.remove());
+            el.remove();
+            document.body.style.pointerEvents = "";
+            document.body.style.overflow = "";
+            document.body.classList.remove("arco-modal-open");
+        })
+        .catch(() => {});
+    await page.waitForTimeout(50);
+}
+
+let lastLoggedLocalStorage: string | null = null;
+
 /**
- * Menutup popup pengganggu (seperti modal "Fitur Baru" dengan tombol "Pahami")
- * secara instan (< 300ms). Tidak pernah menunggu jika popup tidak ada,
- * dan tidak akan menyentuh modal penjadwalan ("Bab Terbit").
+ * Menutup popup pengganggu (mis. modal "Fitur Baru" dengan tombol "Pahami").
+ * - Cepat: jika tidak ada `.arco-modal-wrapper` visible, langsung return (beberapa ms).
+ * - Memeriksa SEMUA wrapper visible; mencatat isi modal ke log.
+ * - Urutan: klik tombol tutup (timeout 600ms) -> Escape -> tunggu hidden/detached (1500ms).
+ * - Fallback hapus paksa hanya untuk popup promo "Fitur Baru"; modal tak dikenal -> throw Error beserta teksnya.
+ * - `protectScheduling` (default true): jangan sentuh modal penjadwalan "Bab Terbit".
  */
-export async function dismissPopups(page: Page, allowEscape = false): Promise<boolean> {
+export async function dismissPopups(
+    page: Page,
+    opts: { protectScheduling?: boolean } = {}
+): Promise<boolean> {
     if (page.isClosed()) return false;
+    const protectScheduling = opts.protectScheduling ?? true;
 
     let dismissedAny = false;
-    const maxIterations = 3;
 
-    for (let i = 0; i < maxIterations; i++) {
-        // Instant check: tidak ada modal di DOM -> langsung keluar (< 5ms)
-        const wrapperCount = await page.locator(selectors.modalWrapper).count().catch(() => 0);
-        const modalCount =
-            wrapperCount > 0 ? wrapperCount : await page.locator(selectors.modal).count().catch(() => 0);
-        if (modalCount === 0) break;
+    for (let round = 0; round < 3; round++) {
+        const wrappers = await getVisibleModalWrappers(page);
+        if (wrappers.length === 0) return dismissedAny;
 
-        const activeModal = page.locator(`${selectors.modal}:visible`).first();
-        const isModalVisible = await activeModal.isVisible().catch(() => false);
-        if (!isModalVisible) break;
+        let handledThisRound = false;
 
-        // Jangan tutup modal penjadwalan ("Bab Terbit")
-        const isSchedulingModal =
-            (await activeModal.locator(selectors.schedulingModalIndicator).count().catch(() => 0)) > 0;
-        if (isSchedulingModal) break;
+        for (const wrapper of wrappers) {
+            if (!(await wrapper.isVisible().catch(() => false))) continue;
 
-        let clicked = false;
-        for (const label of selectors.popupDismissTexts) {
-            const btn = activeModal
-                .locator(`button:has-text("${label}"), [role="button"]:has-text("${label}")`)
-                .first();
-            if ((await btn.count().catch(() => 0)) > 0 && (await btn.isVisible().catch(() => false))) {
-                try {
-                    await btn.click({ timeout: 500 });
-                    console.log(`[Fizzo] ✓ Popup ditutup (${label})`);
-                    clicked = true;
-                    break;
-                } catch {
-                    // Lanjut ke kandidat tombol berikutnya
+            if (protectScheduling) {
+                const isScheduling =
+                    (await wrapper.locator(selectors.schedulingModalIndicator).count().catch(() => 0)) > 0;
+                if (isScheduling) continue;
+            }
+
+            const { text, buttons } = await describeModalWrapper(wrapper);
+            console.log(
+                `[Fizzo] [Modal] Popup terdeteksi\n  innerText: "${text}"\n  tombol: ${JSON.stringify(buttons)}`
+            );
+            const isPromo = PROMO_MODAL_REGEX.test(text);
+
+            // Snapshot localStorage sebelum klik (untuk mengetahui key "sudah dilihat" milik Fizzo)
+            const lsBefore = isPromo
+                ? await page
+                      .evaluate(() => JSON.stringify(Object.fromEntries(Object.entries(localStorage))))
+                      .catch(() => "{}")
+                : null;
+
+            // 1) Klik tombol tutup yang cocok
+            let clicked = false;
+            for (const label of selectors.popupDismissTexts) {
+                const btn = wrapper
+                    .locator("button, [role='button']")
+                    .filter({ hasText: new RegExp(`^\\s*${escapeRegex(label)}\\s*$`, "i") })
+                    .first();
+                if ((await btn.count().catch(() => 0)) > 0 && (await btn.isVisible().catch(() => false))) {
+                    try {
+                        await btn.click({ timeout: 700 });
+                        console.log(`[Fizzo] ✓ Klik tombol popup: "${label}"`);
+                        clicked = true;
+                        break;
+                    } catch {
+                        // coba kandidat berikutnya
+                    }
                 }
+            }
+            if (!clicked) {
+                const closeBtn = wrapper.locator(selectors.modalCloseIcon).first();
+                if ((await closeBtn.count().catch(() => 0)) > 0 && (await closeBtn.isVisible().catch(() => false))) {
+                    try {
+                        await closeBtn.click({ timeout: 700 });
+                        console.log("[Fizzo] ✓ Klik ikon close popup");
+                        clicked = true;
+                    } catch {
+                        // lanjut ke Escape
+                    }
+                }
+            }
+
+            // 2) Fallback Escape
+            if (!clicked) {
+                console.log("[Fizzo] Tidak ada tombol tutup yang cocok, mengirim Escape...");
+                await page.keyboard.press("Escape").catch(() => {});
+            }
+
+            // 3) Wajib tunggu benar-benar hilang (animasi fade-out selesai)
+            let gone = await wrapper
+                .waitFor({ state: "hidden", timeout: 1_500 })
+                .then(() => true)
+                .catch(() => false);
+            if (!gone) gone = !(await wrapper.isVisible().catch(() => false));
+
+            // 4) Jika klik tidak mempan dan masih menempel -> coba Escape sekali lagi bila belum
+            if (!gone && clicked) {
+                await page.keyboard.press("Escape").catch(() => {});
+                gone = await wrapper
+                    .waitFor({ state: "hidden", timeout: 800 })
+                    .then(() => true)
+                    .catch(() => false);
+            }
+
+            // 5) Fallback hapus paksa — HANYA popup promo "Fitur Baru"
+            if (!gone) {
+                if (isPromo) {
+                    console.warn("[Fizzo] Popup promo 'Fitur Baru' masih menempel, menghapus elemen dari DOM...");
+                    await forceRemoveModalWrapper(wrapper, page);
+                    gone = true;
+                } else {
+                    throw new Error(
+                        `Modal tak dikenal menghalangi layar dan tidak bisa ditutup. Isi modal: "${text}" | Tombol: ${JSON.stringify(buttons)}`
+                    );
+                }
+            }
+
+            if (gone) {
+                dismissedAny = true;
+                handledThisRound = true;
+            }
+
+            // Bonus: catat key localStorage yang berubah setelah klik "Pahami" (sekali saja)
+            if (isPromo && lsBefore !== null && lastLoggedLocalStorage === null) {
+                const lsAfter = await page
+                    .evaluate(() => JSON.stringify(Object.fromEntries(Object.entries(localStorage))))
+                    .catch(() => "{}");
+                try {
+                    const b = JSON.parse(lsBefore);
+                    const a = JSON.parse(lsAfter);
+                    const changed = Object.keys(a).filter((k) => b[k] !== a[k]);
+                    lastLoggedLocalStorage = lsAfter;
+                    console.log(
+                        changed.length
+                            ? `[Fizzo] [localStorage] Key berubah setelah menutup popup promo: ${JSON.stringify(
+                                  Object.fromEntries(changed.map((k) => [k, String(a[k]).slice(0, 80)]))
+                              )}`
+                            : "[Fizzo] [localStorage] Tidak ada key localStorage yang berubah setelah menutup popup (flag mungkin disimpan di server/cookie)."
+                    );
+                } catch {}
             }
         }
 
-        if (!clicked) {
-            const closeBtn = activeModal.locator(selectors.modalCloseIcon).first();
-            if ((await closeBtn.count().catch(() => 0)) > 0 && (await closeBtn.isVisible().catch(() => false))) {
-                try {
-                    await closeBtn.click({ timeout: 500 });
-                    console.log("[Fizzo] ✓ Popup ditutup (close icon)");
-                    clicked = true;
-                } catch {
-                    // Lanjut ke fallback Escape jika diizinkan
-                }
-            }
-        }
-
-        if (clicked) {
-            dismissedAny = true;
-            await activeModal.waitFor({ state: "hidden", timeout: 300 }).catch(() => {});
-            continue;
-        }
-
-        if (allowEscape) {
-            await page.keyboard.press("Escape").catch(() => {});
-            await activeModal.waitFor({ state: "hidden", timeout: 300 }).catch(() => {});
-            dismissedAny = true;
-            continue;
-        }
-
-        break;
+        if (!handledThisRound) return dismissedAny;
     }
 
     return dismissedAny;
@@ -972,12 +1099,24 @@ HTML Dump: ${htmlPath}
 
                             await waitUntilPublishBtnReady();
 
-                            // Retry maksimal 3x jika terhalang popup terlambat (.arco-modal-wrapper "Fitur Baru")
-                            const maxClickAttempts = 3;
+                            // Retry maksimal 4x jika terhalang popup terlambat (.arco-modal-wrapper "Fitur Baru")
+                            const maxClickAttempts = 4;
                             let lastClickErr: any = null;
 
                             for (let attempt = 1; attempt <= maxClickAttempts; attempt++) {
-                                await dismissPopups(page, attempt > 1);
+                                // Tutup popup + pastikan benar-benar tidak ada wrapper modal yang visible
+                                // (di sini modal APA PUN adalah penghalang, jadi modal penjadwalan tidak dilindungi)
+                                await dismissPopups(page, { protectScheduling: false });
+                                const stillBlocking = await getVisibleModalWrappers(page);
+                                if (stillBlocking.length > 0) {
+                                    await logBlockingModals(page, `sebelum klik Menerbitkan (percobaan ${attempt})`);
+                                    lastClickErr = new Error(
+                                        `Modal masih menghalangi sebelum klik Menerbitkan (percobaan ${attempt}).`
+                                    );
+                                    await page.waitForTimeout(300);
+                                    continue;
+                                }
+
                                 try {
                                     await targetBtn.click({ timeout: 3_500 });
                                     lastClickErr = null;
@@ -992,15 +1131,16 @@ HTML Dump: ${htmlPath}
 
                                     if (isIntercepted && attempt < maxClickAttempts) {
                                         console.log(
-                                            `[Fizzo] Klik Menerbitkan terhalang (percobaan ${attempt}/${maxClickAttempts}). Menutup popup lalu coba lagi...`
+                                            `[Fizzo] Klik Menerbitkan terhalang (percobaan ${attempt}/${maxClickAttempts}). Mencatat isi modal, menutup popup, lalu coba lagi...`
                                         );
-                                        const dismissed = await dismissPopups(page, true);
-                                        if (!dismissed) {
-                                            await page.keyboard.press("Escape").catch(() => {});
-                                        }
+                                        await logBlockingModals(page, `klik Menerbitkan gagal (percobaan ${attempt})`);
+                                        await dismissPopups(page, { protectScheduling: false });
                                         await page.waitForTimeout(300);
                                         await waitUntilPublishBtnReady();
                                         continue;
+                                    }
+                                    if (isIntercepted) {
+                                        await logBlockingModals(page, `klik Menerbitkan gagal final (percobaan ${attempt})`);
                                     }
                                     throw clickErr;
                                 }

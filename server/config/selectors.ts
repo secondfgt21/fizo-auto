@@ -16,7 +16,7 @@ export const selectors = {
     modal: ".arco-modal",
     modalCloseIcon:
         '.arco-modal-close-icon, .arco-modal-close-btn, .arco-dialog-close-btn, [aria-label="Close"], .arco-icon-close',
-    popupDismissTexts: ["Pahami", "Paham!", "Paham", "Mengerti", "Tutup", "Got it"] as const,
+    popupDismissTexts: ["Pahami", "Paham!", "Paham", "Mengerti", "Tutup", "OK", "Lanjut", "Nanti saja", "Got it"] as const,
 
     // Scheduling ("Bab Terbit") modal selectors
     schedulingModalIndicator:
