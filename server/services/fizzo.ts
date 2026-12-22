@@ -217,6 +217,71 @@ export async function dismissPopups(
 
             // 1) Klik tombol tutup yang cocok
             let clicked = false;
+
+            // 0) Tombol "Konfirmasi" (mis. modal Notifikasi moderasi dengan countdown "Konfirmasi (5s)")
+            const konfirmasiBtn = wrapper
+                .locator("button")
+                .filter({ hasText: /Konfirmasi/i })
+                .first();
+            if (
+                (await konfirmasiBtn.count().catch(() => 0)) > 0 &&
+                (await konfirmasiBtn.isVisible().catch(() => false))
+            ) {
+                const isBtnDisabled = async () =>
+                    konfirmasiBtn
+                        .evaluate(
+                            (el) =>
+                                (el as HTMLButtonElement).disabled ||
+                                el.classList.contains("arco-btn-disabled") ||
+                                el.getAttribute("aria-disabled") === "true"
+                        )
+                        .catch(() => false);
+
+                if (await isBtnDisabled()) {
+                    const btnText = (await konfirmasiBtn.innerText({ timeout: 500 }).catch(() => "")) || "";
+                    const secs = parseInt(btnText.match(/\((\d+)s\)/i)?.[1] ?? "6", 10);
+                    const maxWaitMs = Math.min((secs + 4) * 1000, 15_000);
+                    console.log(`[Fizzo] Tombol Konfirmasi disabled ("${btnText.trim()}"), menunggu maks ${maxWaitMs}ms...`);
+
+                    const waitStart = Date.now();
+                    let ready = false;
+                    while (Date.now() - waitStart < maxWaitMs) {
+                        if (page.isClosed()) return dismissedAny;
+                        const enabled = await konfirmasiBtn.isEnabled().catch(() => false);
+                        if (enabled && !(await isBtnDisabled())) {
+                            ready = true;
+                            break;
+                        }
+                        // modal mungkin hilang sendiri
+                        if (!(await wrapper.isVisible().catch(() => false))) {
+                            ready = true;
+                            break;
+                        }
+                        await page.waitForTimeout(300);
+                    }
+                    if (!ready) {
+                        throw new Error(
+                            `Tombol Konfirmasi tetap disabled setelah ${maxWaitMs}ms. Isi modal: "${text}"`
+                        );
+                    }
+                    console.log(`[Fizzo] Countdown selesai dalam ${Date.now() - waitStart}ms.`);
+                }
+
+                if (await wrapper.isVisible().catch(() => false)) {
+                    await konfirmasiBtn.click({ timeout: 1_500 });
+                    console.log("[Fizzo] ✓ Klik tombol popup: \"Konfirmasi\"");
+                }
+                clicked = true;
+                const closed = await wrapper
+                    .waitFor({ state: "hidden", timeout: 2_000 })
+                    .then(() => true)
+                    .catch(() => false);
+                if (closed) {
+                    dismissedAny = true;
+                    handledThisRound = true;
+                    continue;
+                }
+            }
             for (const label of selectors.popupDismissTexts) {
                 const btn = wrapper
                     .locator("button, [role='button']")
@@ -318,6 +383,7 @@ export class FizzoService {
     context: BrowserContext | null = null;
     page: Page | null = null;
     private closingPromise: Promise<void> | null = null;
+    private savedStorageState: any = null;
 
     async ensureBrowser(headless = true) {
         if (
@@ -363,10 +429,12 @@ export class FizzoService {
         });
 
         const cookiePath = path.join(COOKIES_DIR, "session.enc");
-        let storageState;
+        let storageState: any;
 
         try {
-            if (fs.existsSync(cookiePath)) {
+            if (this.savedStorageState) {
+                storageState = this.savedStorageState;
+            } else if (fs.existsSync(cookiePath)) {
                 const encrypted = fs.readFileSync(cookiePath, "utf-8");
                 storageState = JSON.parse(decrypt(encrypted));
             }
@@ -632,6 +700,15 @@ export class FizzoService {
             this.browser = null;
 
             if (ctx) {
+                // Simpan cookies + localStorage di memori agar restart periodik tidak memunculkan popup lagi
+                try {
+                    this.savedStorageState = await Promise.race([
+                        ctx.storageState(),
+                        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("storageState timeout")), 3_000)),
+                    ]);
+                } catch {
+                    // context mungkin sudah crash; pakai state sebelumnya
+                }
                 await ctx.close().catch(() => {});
             }
             if (br) {
@@ -962,6 +1039,7 @@ HTML Dump: ${htmlPath}
                 "Mengisi nomor chapter",
                 "Isi nomor chapter instan",
                 async () => {
+                    const attemptFill = async () => {
                     await dismissPopups(page);
                     const numStr = chapterNumber.toString();
 
@@ -1013,6 +1091,18 @@ HTML Dump: ${htmlPath}
                                 `Gagal mengisi nomor chapter: nilai input "${verified}" tidak cocok dengan "${numStr}".`
                             );
                         }
+                    }
+                    };
+
+                    try {
+                        await attemptFill();
+                    } catch (firstErr: any) {
+                        console.warn(
+                            `[Fizzo] Isi nomor chapter gagal (${String(firstErr?.message || firstErr).split("\n")[0]}). Menutup popup lalu retry 1x...`
+                        );
+                        await logBlockingModals(page, "isi nomor chapter gagal");
+                        await dismissPopups(page);
+                        await attemptFill();
                     }
                 },
                 selectors.chapterNumberInput,
