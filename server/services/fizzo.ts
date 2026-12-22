@@ -135,7 +135,7 @@ async function describeModalWrapper(wrapper: Locator): Promise<{ text: string; b
         .locator("button, [role='button'], .arco-modal-close-icon, .arco-modal-close-btn")
         .evaluateAll((els) => els.map((e) => (e as HTMLElement).outerHTML.slice(0, 200)))
         .catch(() => [] as string[]);
-    return { text, buttons };
+    return { text, buttons, norm };
 }
 
 /** Cetak isi modal penghalang (innerText ≤300 char + HTML tombol) agar jelas ini popup apa. */
