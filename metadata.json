@@ -1,0 +1,6 @@
+{
+  "name": "Fizzo Upload Manager",
+  "description": "A self-hosted web app to automate uploading thousands of novel chapters to the Fizzo author dashboard using Playwright browser automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
