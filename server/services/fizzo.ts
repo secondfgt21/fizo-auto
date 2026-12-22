@@ -129,8 +129,14 @@ async function getVisibleModalWrappers(page: Page): Promise<Locator[]> {
     return visible;
 }
 
-async function describeModalWrapper(wrapper: Locator): Promise<{ text: string; buttons: string[] }> {
-    const text = (await wrapper.innerText({ timeout: 500 }).catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 300);
+async function describeModalWrapper(
+    wrapper: Locator
+): Promise<{ text: string; buttons: string[]; norm: string }> {
+    const inner = await wrapper.innerText({ timeout: 500 }).catch(() => "");
+    const content = await wrapper.textContent({ timeout: 500 }).catch(() => "");
+    const text = (inner || content || "").replace(/\s+/g, " ").trim().slice(0, 300);
+    // Gabungan innerText + textContent (dinormalisasi, lowercase) agar matching rule tahan terhadap spasi/newline
+    const norm = `${inner || ""} ${content || ""}`.replace(/\s+/g, " ").trim().toLowerCase();
     const buttons = await wrapper
         .locator("button, [role='button'], .arco-modal-close-icon, .arco-modal-close-btn")
         .evaluateAll((els) => els.map((e) => (e as HTMLElement).outerHTML.slice(0, 200)))
