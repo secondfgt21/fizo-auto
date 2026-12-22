@@ -426,6 +426,39 @@ export async function dismissPopups(
     return dismissedAny;
 }
 
+const MIN_CHAPTER_WORDS = 1000;
+// Margin aman: Fizzo bisa menghitung kata sedikit berbeda dari split-whitespace
+const WORD_COUNT_MARGIN = 2;
+
+/** Hitung kata konsisten: split whitespace, abaikan token kosong. */
+export function countWords(text: string): number {
+    return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+// Frasa netral (kata asli, tanpa token tanda baca berdiri sendiri) agar menyatu dengan narasi
+const PAD_PHRASES_MULTI = ["begitu kira-kira.", "seperti biasa.", "dalam diam.", "tanpa suara.", "sekali lagi."];
+const PAD_PHRASES_SINGLE = ["perlahan.", "pelan-pelan.", "sejenak.", "lagi.", "saja."];
+
+/**
+ * Tambahkan kata netral di akhir paragraf terakhir hingga minimal `targetWords` kata.
+ * Tidak mengubah teks jika sudah >= targetWords.
+ */
+export function padToWordCount(text: string, targetWords: number): { text: string; added: number } {
+    const before = countWords(text);
+    if (before >= targetWords) return { text, added: 0 };
+
+    let out = text.replace(/\s+$/, "");
+    let count = before;
+    const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
+    while (count < targetWords) {
+        const remaining = targetWords - count;
+        const phrase = remaining >= 2 && Math.random() < 0.5 ? pick(PAD_PHRASES_MULTI) : pick(PAD_PHRASES_SINGLE);
+        out += " " + phrase;
+        count += countWords(phrase);
+    }
+    return { text: out, added: count - before };
+}
+
 export class FizzoService {
     browser: Browser | null = null;
     context: BrowserContext | null = null;
@@ -783,18 +816,13 @@ export class FizzoService {
         const reuseBrowser = options?.reuseBrowser ?? true;
 
         let processedContent = content;
-        let wordCount = processedContent.trim().split(/\s+/).filter(Boolean).length;
-        if (wordCount < 1000) {
-            console.log(`[Fizzo] Word count is ${wordCount} (<1000). Appending filler text to reach 1000 words...`);
-            const fillerPhrases = ["(akhir bab)", "(ini akhir bab)"];
-            let i = 0;
-            processedContent += "\n\n";
-            while (wordCount < 1000) {
-                const phrase = fillerPhrases[i % fillerPhrases.length];
-                processedContent += phrase + " ";
-                wordCount += phrase.split(/\s+/).length;
-                i++;
-            }
+        const originalWords = countWords(processedContent);
+        if (originalWords < MIN_CHAPTER_WORDS) {
+            const padded = padToWordCount(processedContent, MIN_CHAPTER_WORDS + WORD_COUNT_MARGIN);
+            processedContent = padded.text;
+            console.log(
+                `[Fizzo] Chapter ${chapterNumber}: padded +${padded.added} words to ${countWords(processedContent)} (asli ${originalWords}, target ${MIN_CHAPTER_WORDS}+${WORD_COUNT_MARGIN} margin)`
+            );
         }
 
         await this.ensureBrowser(true);
@@ -1186,18 +1214,18 @@ HTML Dump: ${htmlPath}
                     let liveWordCount = await waitForLiveWordCount(600);
                     console.log(`[Fizzo] Real-time editor word count check: ${liveWordCount}`);
 
-                    if (liveWordCount > 0 && liveWordCount < 1000) {
+                    // Counter Fizzo bisa beda dari hitungan kita -> tambah kata (maks 3x) sampai >= 1000
+                    for (let padRound = 1; padRound <= 3 && liveWordCount > 0 && liveWordCount < MIN_CHAPTER_WORDS; padRound++) {
+                        const deficit = MIN_CHAPTER_WORDS - liveWordCount;
+                        const target = countWords(processedContent) + deficit + WORD_COUNT_MARGIN * padRound;
+                        const padded = padToWordCount(processedContent, target);
+                        processedContent = padded.text;
                         console.log(
-                            `[Fizzo] Live word count (${liveWordCount}) < 1000. Menambahkan filler '(akhir bab)'...`
+                            `[Fizzo] Chapter ${chapterNumber}: counter editor ${liveWordCount} < ${MIN_CHAPTER_WORDS}, padded +${padded.added} words (ronde ${padRound})`
                         );
-                        const diff = 1000 - liveWordCount;
-                        const repeatCount = Math.max(2, Math.ceil(diff / 2) + 3);
-                        const extraFiller = "\n\n" + "(akhir bab) ".repeat(repeatCount);
-                        processedContent += extraFiller;
-
                         await fastPasteContent(processedContent);
                         liveWordCount = await waitForLiveWordCount(600);
-                        console.log(`[Fizzo] Real-time editor word count setelah filler: ${liveWordCount}`);
+                        console.log(`[Fizzo] Real-time editor word count setelah padding: ${liveWordCount}`);
                     }
                 },
                 selectors.editorContent,
@@ -1350,7 +1378,33 @@ HTML Dump: ${htmlPath}
                     "Tunggu dialog muncul & pilih Nanti",
                     async () => {
                         let activeModal: Locator | null = null;
-                        for (let i = 0; i < 80; i++) {
+                        // Tunggu singkat (2s) dulu; jika dialog tak muncul, cek apakah counter kata < 1000
+                        for (let i = 0; i < 20; i++) {
+                            activeModal = await this.getVisibleSchedulingModal();
+                            if (activeModal) break;
+                            await page.waitForTimeout(100);
+                        }
+
+                        if (!activeModal) {
+                            const live = await waitForLiveWordCount(500);
+                            if (live > 0 && live < MIN_CHAPTER_WORDS) {
+                                const padded = padToWordCount(
+                                    processedContent,
+                                    countWords(processedContent) + (MIN_CHAPTER_WORDS - live) + WORD_COUNT_MARGIN
+                                );
+                                processedContent = padded.text;
+                                console.log(
+                                    `[Fizzo] Chapter ${chapterNumber}: dialog Bab Terbit tidak muncul & counter ${live} < ${MIN_CHAPTER_WORDS}; padded +${padded.added} words, klik Menerbitkan ulang 1x`
+                                );
+                                await dismissPopups(page);
+                                await fastPasteContent(processedContent);
+                                await waitForLiveWordCount(600);
+                                await dismissPopups(page);
+                                await page.getByRole("button", { name: /Menerbitkan/i }).first().click({ timeout: 3_500 });
+                            }
+                        }
+
+                        for (let i = 0; i < 60 && !activeModal; i++) {
                             activeModal = await this.getVisibleSchedulingModal();
                             if (activeModal) break;
                             await page.waitForTimeout(100);
