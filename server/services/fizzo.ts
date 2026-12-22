@@ -115,6 +115,8 @@ function escapeRegex(str: string): string {
 }
 
 const PROMO_MODAL_REGEX = /Fitur Baru|format tebal atau miring/i;
+// Dicocokkan terhadap teks yang sudah dinormalisasi (lowercase, spasi tunggal)
+const DRAFT_RECOVERY_REGEX = /memulihkan teks|belum disimpan|tidak,?\s*terima kasih/;
 
 /** Semua `.arco-modal-wrapper` yang benar-benar terlihat (bukan hanya .first()). */
 async function getVisibleModalWrappers(page: Page): Promise<Locator[]> {
@@ -202,11 +204,51 @@ export async function dismissPopups(
                 if (isScheduling) continue;
             }
 
-            const { text, buttons } = await describeModalWrapper(wrapper);
+            const { text, buttons, norm } = await describeModalWrapper(wrapper);
             console.log(
                 `[Fizzo] [Modal] Popup terdeteksi\n  innerText: "${text}"\n  tombol: ${JSON.stringify(buttons)}`
             );
             const isPromo = PROMO_MODAL_REGEX.test(text);
+
+            // Rule: modal "pulihkan teks yang belum disimpan" -> SELALU klik "Tidak, terima kasih" (jangan "Pemulihan")
+            if (DRAFT_RECOVERY_REGEX.test(norm)) {
+                console.log("[Fizzo] Modal pemulihan draf terdeteksi, mengklik 'Tidak, terima kasih'...");
+                let declineBtn = wrapper.getByRole("button", { name: /tidak,?\s*terima\s*kasih/i }).first();
+                if ((await declineBtn.count().catch(() => 0)) === 0) {
+                    declineBtn = wrapper.locator('button:has-text("Tidak, terima kasih")').first();
+                }
+                if ((await declineBtn.count().catch(() => 0)) === 0) {
+                    declineBtn = wrapper.locator("button").filter({ hasText: /tidak.*terima\s*kasih/i }).first();
+                }
+                if ((await declineBtn.count().catch(() => 0)) === 0) {
+                    throw new Error(
+                        `Modal pemulihan draf terdeteksi tetapi tombol "Tidak, terima kasih" tidak ditemukan. Isi modal: "${text}" | Tombol: ${JSON.stringify(buttons)}`
+                    );
+                }
+                try {
+                    await declineBtn.click({ timeout: 1_000 });
+                } catch {
+                    // Fallback: klik via event DOM jika tertutup animasi/overlay
+                    await declineBtn.dispatchEvent("click", undefined, { timeout: 1_000 }).catch(() => {});
+                }
+                let closed = await wrapper
+                    .waitFor({ state: "hidden", timeout: 2_000 })
+                    .then(() => true)
+                    .catch(() => false);
+                if (!closed && (await wrapper.isVisible().catch(() => false))) {
+                    await declineBtn.dispatchEvent("click", undefined, { timeout: 1_000 }).catch(() => {});
+                    closed = await wrapper
+                        .waitFor({ state: "hidden", timeout: 2_000 })
+                        .then(() => true)
+                        .catch(() => false);
+                }
+                if (!closed) {
+                    throw new Error(`Modal pemulihan draf tidak menutup setelah klik "Tidak, terima kasih". Isi modal: "${text}"`);
+                }
+                dismissedAny = true;
+                handledThisRound = true;
+                continue;
+            }
 
             // Snapshot localStorage sebelum klik (untuk mengetahui key "sudah dilihat" milik Fizzo)
             const lsBefore = isPromo
@@ -1113,8 +1155,27 @@ HTML Dump: ${htmlPath}
                 "Menempel isi chapter",
                 "Paste instan ke editor",
                 async () => {
-                    await dismissPopups(page);
-                    await fastPasteContent(processedContent);
+                    const pasteOnce = async () => {
+                        await dismissPopups(page);
+                        await fastPasteContent(processedContent);
+                        // Modal (mis. "pulihkan teks yang belum disimpan") bisa muncul tepat setelah paste
+                        const dismissedAfter = await dismissPopups(page);
+                        if (dismissedAfter) {
+                            console.log("[Fizzo] Popup muncul setelah paste & sudah ditutup, menempel ulang isi bab...");
+                            await fastPasteContent(processedContent);
+                        }
+                    };
+
+                    try {
+                        await pasteOnce();
+                    } catch (pasteErr: any) {
+                        console.warn(
+                            `[Fizzo] Tempel isi chapter gagal (${String(pasteErr?.message || pasteErr).split("\n")[0]}). Menutup popup lalu retry 1x...`
+                        );
+                        await logBlockingModals(page, "tempel isi chapter gagal");
+                        await dismissPopups(page);
+                        await pasteOnce();
+                    }
 
                     let liveWordCount = await waitForLiveWordCount(600);
                     console.log(`[Fizzo] Real-time editor word count check: ${liveWordCount}`);
